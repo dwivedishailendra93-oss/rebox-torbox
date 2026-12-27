@@ -1,0 +1,10 @@
+{
+  "name": "RexBox",
+  "description": "TorBox library integration for Rex",
+  "addons": [
+    {
+      "id": "rexbox-torbox",
+      "path": "addons/rexbox-torbox"
+    }
+  ]
+}

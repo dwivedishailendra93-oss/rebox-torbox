@@ -1,0 +1,37 @@
+{
+  "id": "rexbox-torbox",
+  "name": "RexBox TorBox",
+  "version": "0.1.0",
+  "description": "Browse and play video files already in your TorBox library. Direct TorBox API integration for Rex (no AIOStreams).",
+  "hosts": [
+    "api.torbox.app",
+    "*.torbox.app",
+    "*.torbox.cdn",
+    "*"
+  ],
+  "config": [
+    {
+      "key": "api_key",
+      "label": "TorBox API Key",
+      "type": "secret",
+      "required": true,
+      "help": "From TorBox Settings → API key. Never shared or logged."
+    },
+    {
+      "key": "only_completed",
+      "label": "Only completed / cached torrents",
+      "type": "bool",
+      "default": true,
+      "help": "When enabled, skips torrents that are still downloading or failed."
+    },
+    {
+      "key": "page_size",
+      "label": "Torrents per page (API)",
+      "type": "number",
+      "default": 100,
+      "help": "TorBox default is 1000. Lower values reduce memory pressure on large libraries."
+    }
+  ],
+  "refresh_minutes": 30,
+  "host": "0.8"
+}
