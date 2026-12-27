@@ -187,19 +187,15 @@ export default {
     const torrentId = m[1];
     const fileId = m[2];
 
-    // Prefer a direct CDN URL (token in query). Permalink with redirect=true also works
-    // but keeps the key in the URL that Rex will request; both expose the key to the
-    // network path. We still never put the key in source or logs.
+    // rex-addons fetch returns {status, ok, headers (plain object), url, text(), json(), bytes()}.
+    // headers is NOT a Headers instance — do not call headers.get().
     const url = new URL(`${API_BASE}/torrents/requestdl`);
     url.searchParams.set("token", String(apiKey).trim());
     url.searchParams.set("torrent_id", torrentId);
     url.searchParams.set("file_id", fileId);
-    // Do not set redirect=true here so we can return a clean CDN link if the API returns JSON.
-    // Some clients prefer the final CDN host; TorBox docs allow both styles.
 
     const res = await fetch(url.toString(), {
       headers: { Accept: "application/json" },
-      redirect: "follow",
     });
 
     if (res.status === 401 || res.status === 403) {
@@ -209,24 +205,35 @@ export default {
       throw new Error("RETRY_AFTER 60: TorBox rate limit on download link");
     }
     if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`requestdl failed: ${res.status} ${text.slice(0, 200)}`);
+      let detail = "";
+      try {
+        detail = await res.text();
+      } catch (_) {}
+      throw new Error(`requestdl failed: ${res.status} ${String(detail).slice(0, 200)}`);
     }
 
-    const contentType = (res.headers.get("content-type") || "").toLowerCase();
-    if (contentType.includes("application/json")) {
-      const body = await res.json();
-      if (body && body.success === false) {
-        throw new Error(body.detail || body.error || "requestdl failed");
+    // Prefer JSON body (CDN URL in data). If body is not JSON, fall back to final res.url
+    // when the sandbox already followed a redirect away from requestdl.
+    let body;
+    try {
+      body = await res.json();
+    } catch (_) {
+      if (res.url && !String(res.url).includes("/torrents/requestdl")) {
+        return { url: res.url };
       }
-      const link = typeof body?.data === "string" ? body.data : body?.data?.url || body?.data?.link;
-      if (!link || typeof link !== "string") {
-        throw new Error("requestdl returned no download URL");
-      }
-      return { url: link };
+      throw new Error("requestdl returned non-JSON and no CDN redirect URL");
     }
 
-    // If TorBox already redirected to the CDN, use the final URL.
-    return { url: res.url };
+    if (body && body.success === false) {
+      throw new Error(body.detail || body.error || "requestdl failed");
+    }
+    const link =
+      typeof body?.data === "string"
+        ? body.data
+        : body?.data?.url || body?.data?.link || body?.data?.download_link;
+    if (!link || typeof link !== "string") {
+      throw new Error("requestdl returned no download URL");
+    }
+    return { url: link };
   },
 };

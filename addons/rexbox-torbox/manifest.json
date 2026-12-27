@@ -1,7 +1,7 @@
 {
   "id": "rexbox-torbox",
   "name": "RexBox TorBox",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Browse and play video files already in your TorBox library. Direct TorBox API integration for Rex (no AIOStreams).",
   "hosts": [
     "api.torbox.app",
