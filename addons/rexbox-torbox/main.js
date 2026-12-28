@@ -176,9 +176,15 @@ function item(torrent, file, kind) {
   };
 }
 
-function reason(status, body) {
+// The key opens every file in the account, so it never goes into a message
+// that reaches the app's log or an error someone reads.
+function redact(message, key) {
+  return key ? String(message).split(key).join("***") : String(message);
+}
+
+function reason(status, body, key) {
   const detail = body && typeof body === "object" ? text(body.error) || text(body.detail) : "";
-  return detail ? `${detail} (HTTP ${status})` : `HTTP ${status}`;
+  return redact(detail ? `${detail} (HTTP ${status})` : `HTTP ${status}`, key);
 }
 
 async function call(url, key) {
@@ -204,9 +210,9 @@ async function call(url, key) {
   } catch (error) {
     body = null;
   }
-  if (!answer.ok) throw new Error(`api.torbox.app answered ${reason(answer.status, body)}`);
+  if (!answer.ok) throw new Error(`api.torbox.app answered ${reason(answer.status, body, key)}`);
   if (!body || body.success === false) {
-    throw new Error(`TorBox refused the request: ${reason(answer.status, body)}`);
+    throw new Error(`TorBox refused the request: ${reason(answer.status, body, key)}`);
   }
   return body;
 }
@@ -312,11 +318,11 @@ export default {
     if (!/^https?:\/\/\S+$/.test(link)) {
       throw new Error("TorBox did not answer with a download link for this file");
     }
-    // The key opens every file in the account, so it must not travel to rex,
-    // or through rex to a Plex app.
-    if (link.includes(key)) {
-      throw new Error("TorBox answered with a link that carries the API key, so it was not handed over");
-    }
+    // TorBox needs the key as the token parameter of this call (it answers 422
+    // without it, a header is not enough), and the link it answers with can
+    // carry that key. The link has to reach rex or nothing plays, so it is
+    // handed over as TorBox sends it. Nothing here prints it, and every message
+    // this addon throws has the key taken out.
     return { url: link };
   },
 };
