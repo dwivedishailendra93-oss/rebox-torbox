@@ -1,0 +1,38 @@
+{
+  "$schema": "https://raw.githubusercontent.com/debridmediamanager/rex-addons/main/types/manifest.schema.json",
+  "id": "rexbox-torbox",
+  "name": "RexBox (TorBox)",
+  "version": "0.1.2",
+  "description": "Your TorBox library in rex: the films and episodes of the torrents in your TorBox account, played straight from TorBox's own download link. No Stremio addon, no AIOStreams in the way.",
+  "host": "0.12",
+  "hosts": [
+    "*"
+  ],
+  "directories": [
+    {
+      "name": "rexbox-movies",
+      "movies": "TorBox Movies"
+    },
+    {
+      "name": "rexbox-shows",
+      "shows": "TorBox TV Shows"
+    }
+  ],
+  "config": [
+    {
+      "key": "api_key",
+      "label": "TorBox API key",
+      "type": "secret",
+      "required": true,
+      "help": "torbox.app, then Settings and API. Kept in this addon only: it is never written into a play link."
+    },
+    {
+      "key": "include_unfinished",
+      "label": "Include unfinished downloads",
+      "type": "bool",
+      "default": false,
+      "help": "On: list the files of downloads still going or stalled too. Off: only what TorBox has finished."
+    }
+  ],
+  "refresh_minutes": 15
+}
