@@ -1,37 +1,38 @@
 {
+  "$schema": "https://raw.githubusercontent.com/debridmediamanager/rex-addons/main/types/manifest.schema.json",
   "id": "rexbox-torbox",
-  "name": "RexBox TorBox",
-  "version": "0.1.1",
-  "description": "Browse and play video files already in your TorBox library. Direct TorBox API integration for Rex (no AIOStreams).",
+  "name": "RexBox (TorBox)",
+  "version": "0.1.2",
+  "description": "Your TorBox library in rex: the films and episodes of the torrents in your TorBox account, played straight from TorBox's own download link. No Stremio addon, no AIOStreams in the way.",
+  "host": "0.12",
   "hosts": [
-    "api.torbox.app",
-    "*.torbox.app",
-    "*.torbox.cdn",
     "*"
+  ],
+  "directories": [
+    {
+      "name": "rexbox-movies",
+      "movies": "TorBox Movies"
+    },
+    {
+      "name": "rexbox-shows",
+      "shows": "TorBox TV Shows"
+    }
   ],
   "config": [
     {
       "key": "api_key",
-      "label": "TorBox API Key",
+      "label": "TorBox API key",
       "type": "secret",
       "required": true,
-      "help": "From TorBox Settings → API key. Never shared or logged."
+      "help": "torbox.app, then Settings and API. Kept in this addon only: it is never written into a play link."
     },
     {
-      "key": "only_completed",
-      "label": "Only completed / cached torrents",
+      "key": "include_unfinished",
+      "label": "Include unfinished downloads",
       "type": "bool",
-      "default": true,
-      "help": "When enabled, skips torrents that are still downloading or failed."
-    },
-    {
-      "key": "page_size",
-      "label": "Torrents per page (API)",
-      "type": "number",
-      "default": 100,
-      "help": "TorBox default is 1000. Lower values reduce memory pressure on large libraries."
+      "default": false,
+      "help": "On: list the files of downloads still going or stalled too. Off: only what TorBox has finished."
     }
   ],
-  "refresh_minutes": 30,
-  "host": "0.8"
+  "refresh_minutes": 15
 }

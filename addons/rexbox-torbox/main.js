@@ -1,238 +1,321 @@
-// @ts-check
-/// <reference path="../../types/rex-addons.d.ts" />
-/**
- * RexBox TorBox – Phase 1: library browser + playback.
- * Lists playable video files from the user's TorBox account and resolves CDN links on open.
- *
- * Official references:
- * - Rex addons: https://github.com/debridmediamanager/rex-addons/blob/main/docs/writing-addons.md
- * - TorBox API: https://api-docs.torbox.app/
- */
+// RexBox for rex: your TorBox library, straight from the TorBox API.
+//
+// Phase 1 is the library only. It lists the video files of the torrents in a
+// TorBox account as rex titles, and asks TorBox for a play link when rex opens
+// one. There is no TMDB, no search, no discovery and no AIOStreams here.
+//
+// Two things rex-addons does for us, so this file does not:
+//   - It probes every title we send without media_info, through open(), and
+//     remembers the probe by the title's id. So a sync lists the library at
+//     once, and the titles appear as they are probed.
+//   - It serves the bytes: open() hands rex a link on TorBox's CDN, and rex
+//     reads the file from there, seeking included.
 
-const API_BASE = "https://api.torbox.app/v1/api";
-const VIDEO_EXT = /\.(mkv|mp4|m4v|avi|mov|webm|ts|m2ts|mpg|mpeg)$/i;
-const READY_STATES = new Set([
-  "completed",
-  "cached",
-  "uploading", // often means fully downloaded and seeding
-]);
+const API = "https://api.torbox.app";
+const PAGE = 1000; // TorBox's own maximum for one list request
+const MAX_PAGES = 50;
 
-/**
- * @param {string} apiKey
- * @param {string} path
- * @param {Record<string, string|number|boolean|undefined>} [query]
- */
-async function torboxGet(apiKey, path, query = {}) {
-  const url = new URL(`${API_BASE}${path}`);
-  for (const [k, v] of Object.entries(query)) {
-    if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));
+// The video extensions rex accepts (rex docs/feed-api.md, "Only video, or a track").
+const VIDEO =
+  /\.(?:3g2|3gp|asf|avc|avi|avs|bivx|divx|dv|dvr-ms|evo|fli|flv|m2t|m2ts|m2v|m4v|mkv|mk3d|mov|mp4|mpeg|mpg|mts|nsv|nuv|ogm|ogv|pva|qt|rm|rmvb|svq3|tp|ts|ty|vdr|vob|vp3|webm|wmv|wtv|xvid)$/i;
+
+// Files beside the feature that are not the feature. rex drops samples by
+// itself; trailers and teasers it would keep as films of their own.
+// These words are release tags wherever they sit: a creditless opening is
+// never the episode, and a trailer file says so.
+const EXTRA_ANY = /(?:^|[^a-z0-9])(?:ncop|nced|creditless|tlr)(?:[^a-z0-9]|$)/i;
+// These only count at the end of the name. A film called The Interview is a
+// film; a file called ...-interview is a clip beside it.
+const EXTRA_END =
+  /(?:^|[ ._-])(?:sample|trailer|trailers|teaser|teasers|featurette|featurettes|interview|deleted[ ._-]?scenes?|behind[ ._-]?the[ ._-]?scenes|bloopers?|outtakes?)$/i;
+
+// Where a release says which episode it is. Longest form first: S01E02, S01 E02,
+// S01E02E03, 1x02, Season 1 Episode 2, then the bare E01 Running Man uses.
+const PATTERNS = [
+  /(?:^|[^a-z0-9])s(\d{1,3})[ ._-]*e(\d{1,4})(?:[ ._-]*-?e(\d{1,4}))?(?![0-9])/i,
+  /(?:^|[^a-z0-9])(\d{1,2})x(\d{2,3})(?![0-9])/i,
+  /(?:^|[^a-z0-9])season[ ._-]*(\d{1,3})[ ._-]*(?:episode|ep)[ ._-]*(\d{1,4})/i,
+  /(?:^|[^a-z0-9])e(?:p)?[ ._-]*(\d{1,4})(?![0-9a-z])/i,
+];
+
+// Where a release name stops being a title and starts being a description.
+const JUNK =
+  /(?:^|[ ._\-[(])(?:2160p|1080p|720p|576p|480p|4k|uhd|hdr10\+?|hdr|dolby[ ._-]?vision|sdr|blu[ ._-]?ray|bdrip|brrip|bdremux|remux|web[ ._-]?dl|webrip|webdl|hdtv|pdtv|dvdrip|dvd|hdrip|camrip|hdcam|x26[45]|h[ .]?26[45]|hevc|avc|10[ ._-]?bit|8[ ._-]?bit|aac\d?|ac3|eac3|ddp\d?|dts(?:[ ._-]?hd)?|truehd|atmos|flac|opus|proper|repack|extended|uncut|unrated|remastered|dual[ ._-]?audio|multi|esubs?|subs?|dubbed)\b/i;
+
+// Tags that still hang on the end after that, as "... Black Clover 001 (BD".
+const TAIL = /(?:^|[\s\-(])(?:bd|bdremux|web|webdl|hdr|dv|sdr|remux|proper|repack|nf|amzn|dsnp|atvp|hmax|max|ita|eng|hin|vostfr|multi)$/i;
+
+// A number a season pack numbers its episodes with, as "Black Clover 001".
+const TRAILING_NUMBER = /(?:^|[ ._\-(])(\d{1,4})\s*$/;
+
+// Files that sit inside a release but are not it: a disc's own structure, a
+// readme someone shipped as a video, a bare number.
+const NOT_A_FEATURE =
+  /(?:^|[\\/])(?:bdmv|certificate|video_ts|audio_ts)[\\/]|(?:^|[\\/])(?:readme|index|movieobject|bdmv|vts_\d+|video_ts)\.\w+$|^\d{3,6}\.\w+$/i;
+
+function text(value) {
+  return typeof value === "string" ? value : "";
+}
+
+// Everything before the release tags: "The.Odyssey.2026.2160p..." -> "The.Odyssey.2026".
+function beforeJunk(name) {
+  const found = JUNK.exec(name);
+  return (found ? name.slice(0, found.index) : name).trim();
+}
+
+// A release name as a title someone reads, and the year when it says one.
+function tidy(name) {
+  let value = beforeJunk(text(name))
+    // A bracketed year is the year; every other bracket is a release tag.
+    .replace(/[\[({]\s*((?:19|20)\d{2})\s*[\])}]/g, " $1 ")
+    .replace(/\[[^\]]*\]|\([^)]*\)|\{[^}]*\}/g, " ")
+    .replace(/[._]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  for (let i = 0; i < 4; i++) value = value.replace(TAIL, "").trim();
+  // A release name often carries its site, and a dash the title does not.
+  value = value.replace(/^www\s+\S+\s+\S{2,4}\s*[-\u2013:]?\s+/i, "");
+  value = value.replace(/\s+[-\u2013]+\s+/g, " ");
+  let year;
+  const found = [...value.matchAll(/(?:^|\s)((?:19|20)\d{2})(?=\s|$)/g)].pop();
+  if (found) {
+    year = found[1];
+    value = value.slice(0, found.index).trim();
   }
-  const res = await fetch(url.toString(), {
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      Accept: "application/json",
-    },
+  value = value.replace(/^[\s\-–—:]+|[\s\-–—:]+$/g, "").replace(/\s+-\s*$/, "").trim();
+  return { title: value, year };
+}
+
+function episodeIn(stem) {
+  for (const pattern of PATTERNS) {
+    const found = pattern.exec(stem);
+    if (!found) continue;
+    // The bare E01 pattern has one group: no season, so season 1.
+    const single = found.length === 2;
+    const season = single ? 1 : Number(found[1]);
+    const episode = Number(single ? found[1] : found[2]);
+    if (!episode) continue;
+    const end = found[3] ? Number(found[3]) : 0;
+    return {
+      season: season || 1,
+      episode,
+      episode_end: end > episode ? end : undefined,
+      before: stem.slice(0, found.index),
+      after: stem.slice(found.index + found[0].length),
+    };
+  }
+  return null;
+}
+
+// A torrent of several videos with no S01E02 anywhere: anime and other packs
+// number their episodes at the end of the name, as "Black Clover 001". Taken
+// only when every file of the torrent carries its own number.
+function absoluteNumbers(stems) {
+  if (stems.length < 3) return null;
+  const found = stems.map((stem) => {
+    const name = tidy(stem).title;
+    const match = TRAILING_NUMBER.exec(name);
+    if (!match) return null;
+    // "Part 1", "CD1": the number of a film's half, not of an episode.
+    if (/[ ._\-(](?:part|pt|cd|disc|disk)$/i.test(name.slice(0, match.index))) return null;
+    const prefix = name.slice(0, match.index).trim();
+    if (prefix.length < 2) return null;
+    return { prefix: prefix.toLowerCase(), number: Number(match[1]) };
   });
-  if (res.status === 401 || res.status === 403) {
-    throw new Error("TorBox API key is invalid or account is not allowed");
+  const counts = new Map();
+  for (const one of found) if (one) counts.set(one.prefix, (counts.get(one.prefix) || 0) + 1);
+  if (!counts.size) return null;
+  // A pack repeats its show's name on every file; a collection does not.
+  const [prefix, count] = [...counts.entries()].sort((a, b) => b[1] - a[1])[0];
+  if (count < 3 || count < stems.length * 0.6) return null;
+  const numbers = found.map((one) => (one && one.prefix === prefix ? one.number : null));
+  const used = numbers.filter((number) => number !== null);
+  if (new Set(used).size !== used.length) return null;
+  return numbers;
+}
+
+function safeName(name) {
+  let base = text(name).split("/").pop().replace(/[\\\x00-\x1f]/g, "_").replace(/^\.+/, "").trim();
+  if (!base) base = "video.mp4";
+  const dot = base.lastIndexOf(".");
+  const extension = dot > 0 ? base.slice(dot) : "";
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  return stem.length > 100 ? stem.slice(0, 100).trim() + extension : base;
+}
+
+function videoFiles(torrent, includeUnfinished) {
+  const ready =
+    torrent.download_finished === true ||
+    torrent.download_present === true ||
+    torrent.cached === true ||
+    /^(completed|cached|uploading)$/i.test(text(torrent.download_state));
+  if (!ready && !includeUnfinished) return [];
+  const files = Array.isArray(torrent.files) ? torrent.files : [];
+  return files.filter((file) => {
+    const name = text(file && file.name);
+    if (!name || !VIDEO.test(name)) return false;
+    if (file.zipped === true) return false;
+    const base = name.split("/").pop().replace(VIDEO, "");
+    if (EXTRA_ANY.test(base) || EXTRA_END.test(base)) return false;
+    if (NOT_A_FEATURE.test(name)) return false;
+    return Number.isFinite(Number(file.id));
+  });
+}
+
+// One rex item for one file of one torrent.
+function item(torrent, file, kind) {
+  const id = Number(torrent.id);
+  const fid = Number(file.id);
+  const name = text(file.name);
+  const folder = kind === "episode" ? "rexbox-shows" : "rexbox-movies";
+  return {
+    id: `tb.${id}.${fid}`,
+    path: `${folder}/tb-${id}-${fid}/${safeName(name)}`,
+    release: `torbox-${id}`,
+    kind,
+  };
+}
+
+function reason(status, body) {
+  const detail = body && typeof body === "object" ? text(body.error) || text(body.detail) : "";
+  return detail ? `${detail} (HTTP ${status})` : `HTTP ${status}`;
+}
+
+async function call(url, key) {
+  let answer;
+  try {
+    answer = await fetch(url, {
+      headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+    });
+  } catch (error) {
+    // Never pass on a message that could carry the request, and the key in it.
+    throw new Error("Cannot reach api.torbox.app. Check this device's connection.");
   }
-  if (res.status === 429) {
-    throw new Error("RETRY_AFTER 60: TorBox rate limit");
+  if (answer.status === 401 || answer.status === 403) {
+    throw new Error("TorBox rejected the API key. Paste a current key in this addon's settings.");
   }
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`TorBox ${path} failed: ${res.status} ${text.slice(0, 200)}`);
+  if (answer.status === 429) {
+    const wait = Number(answer.headers["retry-after"]) || 300;
+    throw new Error(`RETRY_AFTER ${Math.min(Math.max(wait, 60), 86400)}: TorBox is rate limiting this key`);
   }
-  const body = await res.json();
-  if (body && body.success === false) {
-    throw new Error(body.detail || body.error || "TorBox request failed");
+  let body = null;
+  try {
+    body = await answer.json();
+  } catch (error) {
+    body = null;
+  }
+  if (!answer.ok) throw new Error(`api.torbox.app answered ${reason(answer.status, body)}`);
+  if (!body || body.success === false) {
+    throw new Error(`TorBox refused the request: ${reason(answer.status, body)}`);
   }
   return body;
 }
 
-/**
- * Paginate mylist until exhausted.
- * @param {string} apiKey
- * @param {number} pageSize
- * @param {boolean} onlyCompleted
- */
-async function fetchAllTorrents(apiKey, pageSize, onlyCompleted) {
-  /** @type {any[]} */
+async function listTorrents(key) {
   const all = [];
-  let offset = 0;
-  const limit = Math.max(10, Math.min(1000, pageSize || 100));
-
-  for (;;) {
-    const body = await torboxGet(apiKey, "/torrents/mylist", {
-      offset,
-      limit,
-      // bypass_cache: false by default – respect TorBox cache guidance
-    });
-    const list = Array.isArray(body?.data) ? body.data : body?.data ? [body.data] : [];
-    if (list.length === 0) break;
-
-    for (const t of list) {
-      if (!t || t.id == null) continue;
-      const state = String(t.download_state || t.downloadState || "").toLowerCase();
-      if (onlyCompleted && state && !READY_STATES.has(state) && !(Number(t.progress) >= 1)) {
-        continue;
-      }
-      all.push(t);
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const body = await call(`${API}/v1/api/torrents/mylist?limit=${PAGE}&offset=${page * PAGE}`, key);
+    const list = Array.isArray(body.data) ? body.data : [];
+    for (const torrent of list) {
+      if (torrent && Number.isFinite(Number(torrent.id))) all.push(torrent);
     }
-
-    if (list.length < limit) break;
-    offset += limit;
-    // Safety cap for extremely large libraries
-    if (offset > 20000) break;
+    if (list.length < PAGE) break;
   }
   return all;
 }
 
-/**
- * Build a stable Rex item id from torrent + file.
- * @param {number|string} torrentId
- * @param {number|string} fileId
- */
-function itemId(torrentId, fileId) {
-  return `tb-${torrentId}-${fileId}`;
-}
-
-/**
- * Sanitize a path segment for Rex (no leading slash, no empty/.. parts).
- * @param {string} name
- */
-function safePathPart(name) {
-  return String(name || "file")
-    .replace(/[\/\\?%*:|"<>]/g, "_")
-    .replace(/^\.+/, "")
-    .trim() || "file";
-}
-
-/**
- * Guess a video extension for the path (Rex will re-probe).
- * @param {string} name
- */
-function videoExt(name) {
-  const m = String(name).match(VIDEO_EXT);
-  return m ? m[0].toLowerCase() : ".mkv";
-}
-
-/**
- * Extract playable files from a torrent object.
- * TorBox returns files as an array of objects with id, name, size, etc.
- * @param {any} torrent
- */
-function playableFiles(torrent) {
-  const files = torrent.files;
-  if (!Array.isArray(files)) return [];
-  return files.filter((f) => f && f.id != null && VIDEO_EXT.test(String(f.name || f.short_name || "")));
-}
-
 export default {
-  /**
-   * @param {any} ctx
-   */
-  async items(ctx) {
-    const apiKey = ctx.config?.api_key;
-    if (!apiKey || !String(apiKey).trim()) {
-      throw new Error("set TorBox API Key first");
-    }
-    const onlyCompleted = ctx.config?.only_completed !== false;
-    const pageSize = Number(ctx.config?.page_size) || 100;
+  async items({ config }) {
+    const key = text(config.api_key).trim();
+    if (!key) throw new Error("Set TorBox API key first");
+    const includeUnfinished = config.include_unfinished === true;
 
-    const torrents = await fetchAllTorrents(String(apiKey).trim(), pageSize, onlyCompleted);
-    /** @type {any[]} */
     const items = [];
+    const seen = new Set();
+    for (const torrent of await listTorrents(key)) {
+      const files = videoFiles(torrent, includeUnfinished);
+      if (!files.length) continue;
+      const stems = files.map((file) => text(file.name).split("/").pop().replace(VIDEO, ""));
+      const numbered = files.length > 1 ? absoluteNumbers(stems) : null;
 
-    for (const t of torrents) {
-      const torrentId = t.id;
-      const torrentName = t.name || t.filename || `torrent-${torrentId}`;
-      const files = playableFiles(t);
-
-      for (const f of files) {
-        const fileId = f.id;
-        const fileName = f.name || f.short_name || `file-${fileId}`;
-        const base = safePathPart(fileName.split(/[\/\\]/).pop() || fileName);
-        const ext = videoExt(base);
-        const pathName = base.toLowerCase().endsWith(ext) ? base : base + ext;
-
-        items.push({
-          id: itemId(torrentId, fileId),
-          path: `torbox/${safePathPart(torrentName)}/${pathName}`,
-          // Leave kind/ids for Phase 2 (TMDB). Phase 1 shows raw names.
-          name: fileName,
-          display: {
-            title: fileName,
-            // summary can be filled later with torrent name / size
-          },
-        });
-      }
+      files.forEach((file, index) => {
+        const name = text(file.name);
+        const stem = stems[index];
+        const found = episodeIn(stem);
+        let entry;
+        if (found) {
+          const show = tidy(found.before).title || tidy(text(torrent.name)).title || "TorBox";
+          entry = {
+            ...item(torrent, file, "episode"),
+            name: show,
+            season: found.season,
+            episode: found.episode,
+            ...(found.episode_end ? { episode_end: found.episode_end } : {}),
+            display: {
+              title: tidy(found.after).title || `Episode ${found.episode}`,
+              summary: name,
+              show: { title: show },
+            },
+          };
+        } else if (numbered && numbered[index] !== null) {
+          const show =
+            tidy(tidy(stem).title.replace(TRAILING_NUMBER, "")).title ||
+            tidy(text(torrent.name)).title ||
+            "TorBox";
+          entry = {
+            ...item(torrent, file, "episode"),
+            name: show,
+            season: 1,
+            episode: numbered[index],
+            display: {
+              title: `Episode ${numbered[index]}`,
+              summary: name,
+              show: { title: show },
+            },
+          };
+        } else {
+          const label = tidy(stem);
+          const imdb = /\btt\d{7,10}\b/i.exec(name);
+          entry = {
+            ...item(torrent, file, "movie"),
+            name: label.title || text(torrent.name) || stem,
+            display: {
+              title: label.title || text(torrent.name) || stem,
+              ...(label.year ? { date: label.year } : {}),
+              summary: text(torrent.name) || name,
+            },
+            ...(imdb ? { ids: { imdb: imdb[0].toLowerCase() } } : {}),
+          };
+        }
+        // One id once, one path once: rex refuses the second of either.
+        if (seen.has(entry.id) || seen.has(entry.path)) return;
+        seen.add(entry.id);
+        seen.add(entry.path);
+        items.push(entry);
+      });
     }
-
     return items;
   },
 
-  /**
-   * Resolve a playable CDN URL for a library item.
-   * @param {string} id
-   * @param {any} ctx
-   */
-  async open(id, ctx) {
-    const apiKey = ctx.config?.api_key;
-    if (!apiKey || !String(apiKey).trim()) {
-      throw new Error("set TorBox API Key first");
-    }
-    const m = String(id).match(/^tb-(\d+)-(\d+)$/);
-    if (!m) throw new Error(`unknown id: ${id}`);
-    const torrentId = m[1];
-    const fileId = m[2];
-
-    // rex-addons fetch returns {status, ok, headers (plain object), url, text(), json(), bytes()}.
-    // headers is NOT a Headers instance — do not call headers.get().
-    const url = new URL(`${API_BASE}/torrents/requestdl`);
-    url.searchParams.set("token", String(apiKey).trim());
-    url.searchParams.set("torrent_id", torrentId);
-    url.searchParams.set("file_id", fileId);
-
-    const res = await fetch(url.toString(), {
-      headers: { Accept: "application/json" },
+  async open(id, { config }) {
+    const key = text(config.api_key).trim();
+    if (!key) throw new Error("Set TorBox API key first");
+    const found = /^tb\.(\d{1,18})\.(\d{1,18})$/.exec(String(id));
+    if (!found) throw new Error(`Not a TorBox file: ${id}`);
+    const query = new URLSearchParams({
+      token: key,
+      torrent_id: found[1],
+      file_id: found[2],
     });
-
-    if (res.status === 401 || res.status === 403) {
-      throw new Error("TorBox API key is invalid or not allowed for download links");
+    const body = await call(`${API}/v1/api/torrents/requestdl?${query.toString()}`, key);
+    const link = text(body.data);
+    if (!/^https?:\/\/\S+$/.test(link)) {
+      throw new Error("TorBox did not answer with a download link for this file");
     }
-    if (res.status === 429) {
-      throw new Error("RETRY_AFTER 60: TorBox rate limit on download link");
-    }
-    if (!res.ok) {
-      let detail = "";
-      try {
-        detail = await res.text();
-      } catch (_) {}
-      throw new Error(`requestdl failed: ${res.status} ${String(detail).slice(0, 200)}`);
-    }
-
-    // Prefer JSON body (CDN URL in data). If body is not JSON, fall back to final res.url
-    // when the sandbox already followed a redirect away from requestdl.
-    let body;
-    try {
-      body = await res.json();
-    } catch (_) {
-      if (res.url && !String(res.url).includes("/torrents/requestdl")) {
-        return { url: res.url };
-      }
-      throw new Error("requestdl returned non-JSON and no CDN redirect URL");
-    }
-
-    if (body && body.success === false) {
-      throw new Error(body.detail || body.error || "requestdl failed");
-    }
-    const link =
-      typeof body?.data === "string"
-        ? body.data
-        : body?.data?.url || body?.data?.link || body?.data?.download_link;
-    if (!link || typeof link !== "string") {
-      throw new Error("requestdl returned no download URL");
+    // The key opens every file in the account, so it must not travel to rex,
+    // or through rex to a Plex app.
+    if (link.includes(key)) {
+      throw new Error("TorBox answered with a link that carries the API key, so it was not handed over");
     }
     return { url: link };
   },
